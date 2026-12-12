@@ -20,8 +20,8 @@ jobs:
 
       AURORA_FEED: "https://openwrt.eamonxg.fun/snapshots/apk/packages.adb"
 
-      NETSHIFT_VERSION: "0.9.12"
-      NETSHIFT_RELEASE_URL: "https://github.com/yandexru45/netshift/releases/download/0.9.12"
+      NETSHIFT_VERSION: "0.9.13"
+      NETSHIFT_RELEASE_URL: "https://github.com/yandexru45/netshift/releases/download/0.9.13"
 
       SINGBOX_SHA256: "ea8297584c4b624a2349409e4ac53b2fe0cc284c88b2c6dfb6f51efcf7d42195"
 
