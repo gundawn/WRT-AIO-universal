@@ -23,7 +23,7 @@ jobs:
       NETSHIFT_VERSION: "0.9.13"
       NETSHIFT_RELEASE_URL: "https://github.com/yandexru45/netshift/releases/download/0.9.13"
 
-      SINGBOX_SHA256: "ea8297584c4b624a2349409e4ac53b2fe0cc284c88b2c6dfb6f51efcf7d42195"
+      SINGBOX_SHA256: "6bcb806d4342099052a5b992e0a3bc97f75a64016ab27614ec96ec0b0598ff4f"
 
     steps:
       - name: Checkout firmware configuration
