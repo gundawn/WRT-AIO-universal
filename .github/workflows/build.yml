@@ -138,13 +138,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p imagebuilder/packages
-          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/netshift-0.9.12-r1.apk" -o imagebuilder/packages/netshift-0.9.12-r1.apk
-          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/luci-app-netshift-0.9.12-r1.apk" -o imagebuilder/packages/luci-app-netshift-0.9.12-r1.apk
-          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/luci-i18n-netshift-ru-0.9.12.apk" -o /tmp/luci-i18n-netshift-ru.apk
+          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/netshift-0.9.13-r1.apk" -o imagebuilder/packages/netshift-0.9.13-r1.apk
+          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/luci-app-netshift-0.9.13-r1.apk" -o imagebuilder/packages/luci-app-netshift-0.9.13-r1.apk
+          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/luci-i18n-netshift-ru-0.9.13.apk" -o /tmp/luci-i18n-netshift-ru.apk
           mv /tmp/luci-i18n-netshift-ru.apk imagebuilder/packages/luci-i18n-netshift-ru-0.261025.30010.apk
 
-          test -s imagebuilder/packages/netshift-0.9.12-r1.apk
-          test -s imagebuilder/packages/luci-app-netshift-0.9.12-r1.apk
+          test -s imagebuilder/packages/netshift-0.9.13-r1.apk
+          test -s imagebuilder/packages/luci-app-netshift-0.9.13-r1.apk
           test -s imagebuilder/packages/luci-i18n-netshift-ru-0.261025.30010.apk
           echo "All three NetShift APK packages downloaded."
 
