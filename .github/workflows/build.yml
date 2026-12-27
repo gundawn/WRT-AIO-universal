@@ -17,281 +17,958 @@ jobs:
       PROFILE: "xiaomi_mi-router-ax3000t"
 
       IMAGEBUILDER_URL: "https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-imagebuilder-25.12.6-mediatek-filogic.Linux-x86_64.tar.zst"
-
       AURORA_FEED: "https://openwrt.eamonxg.fun/snapshots/apk/packages.adb"
 
-      NETSHIFT_VERSION: "0.9.13"
-      NETSHIFT_RELEASE_URL: "https://github.com/yandexru45/netshift/releases/download/0.9.13"
+      NETSHIFT_API: "https://api.github.com/repos/yandexru45/netshift/releases/latest"
+      LITE_API: "https://api.github.com/repos/yandexru45/sing-box-extended-lite/releases/latest"
 
-      SINGBOX_SHA256: "6bcb806d4342099052a5b992e0a3bc97f75a64016ab27614ec96ec0b0598ff4f"
+      LITE_ASSET: "sing-box-extended-lite-linux-arm64-compressed.tar.gz"
 
     steps:
+      # --------------------------------------------------
+      # CHECKOUT
+      # --------------------------------------------------
+
       - name: Checkout firmware configuration
         uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # BUILD DEPENDENCIES
+      # --------------------------------------------------
 
       - name: Install build dependencies
         run: |
           set -euo pipefail
+
           sudo apt-get update
+
           sudo apt-get install -y \
-            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-            gettext git libncurses-dev libssl-dev python3 python3-setuptools \
-            rsync unzip zlib1g-dev file wget curl zstd squashfs-tools xz-utils
+            build-essential \
+            clang \
+            flex \
+            bison \
+            g++ \
+            gawk \
+            gcc-multilib \
+            g++-multilib \
+            gettext \
+            git \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-setuptools \
+            rsync \
+            unzip \
+            zlib1g-dev \
+            file \
+            wget \
+            curl \
+            zstd \
+            squashfs-tools \
+            xz-utils \
+            binutils \
+            jq
+
+      # --------------------------------------------------
+      # INPUT FILES
+      # --------------------------------------------------
 
       - name: Check input files
         run: |
           set -euo pipefail
-          test -s custom-files.tar.gz || { echo "ERROR: custom-files.tar.gz not found"; exit 1; }
-          test -s packages.txt || { echo "ERROR: packages.txt not found"; exit 1; }
-          echo "Input files present."
+
+          test -s custom-files.tar.gz
+          test -s packages.txt
+
+          echo "Input files verified."
+
+      # --------------------------------------------------
+      # DOWNLOAD IMAGEBUILDER
+      # --------------------------------------------------
 
       - name: Download OpenWrt ImageBuilder
         run: |
           set -euo pipefail
-          wget -q --tries=3 --timeout=60 "$IMAGEBUILDER_URL" -O imagebuilder.tar.zst
+
+          wget -q --tries=3 --timeout=60 \
+            "$IMAGEBUILDER_URL" \
+            -O imagebuilder.tar.zst
+
           mkdir imagebuilder
-          tar --zstd -xf imagebuilder.tar.zst -C imagebuilder --strip-components=1
+
+          tar --zstd -xf imagebuilder.tar.zst \
+            -C imagebuilder \
+            --strip-components=1
 
           test -f imagebuilder/Makefile
           test -f imagebuilder/repositories
-          echo "ImageBuilder extracted successfully."
 
-      - name: Restore configuration archive
+          echo "ImageBuilder extracted."
+
+      # --------------------------------------------------
+      # RESTORE BACKUP WITH PACKAGE FILE FILTERING
+      # --------------------------------------------------
+
+      - name: Restore user configuration and custom files
         run: |
           set -euo pipefail
+
           mkdir -p imagebuilder/files
-          tar -xzf custom-files.tar.gz -C imagebuilder/files
 
-          test -x imagebuilder/files/usr/bin/sing-box || { echo "ERROR: sing-box binary missing from archive"; exit 1; }
+          python3 - <<'PY'
+          import tarfile
+          import os
+          from pathlib import Path
 
-          ACTUAL_HASH="$(sha256sum imagebuilder/files/usr/bin/sing-box | awk '{print $1}')"
-          if [ "$ACTUAL_HASH" != "$SINGBOX_SHA256" ]; then
-            echo "ERROR: Extended Lite binary checksum mismatch"
-            echo "Expected: $SINGBOX_SHA256"
-            echo "Actual:   $ACTUAL_HASH"
-            exit 1
-          fi
-          echo "Configuration archive and Sing-box verified."
+          archive = Path("custom-files.tar.gz")
+          destination = Path("imagebuilder/files")
 
-      - name: Remove stale APK state and NetShift overlay files
+          excluded = {
+              "etc/apk/world",
+              "usr/bin/sing-box",
+              "etc/init.d/sing-box",
+              "usr/libexec/sing-box-core",
+              "etc/netshift/sing-box-pkg-pin",
+              "etc/netshift/core-version.cache",
+          }
+
+          aurora_images = {
+              "www/luci-static/aurora/images/hacker.png",
+              "www/luci-static/aurora/images/photo_2026-11-26_14-47-26.jpg",
+          }
+
+          restored = []
+          skipped = []
+
+          with tarfile.open(archive, "r:gz") as tar:
+              for member in tar.getmembers():
+
+                  name = member.name.lstrip("./")
+
+                  if not name or name.startswith("/"):
+                      skipped.append(name)
+                      continue
+
+                  if ".." in Path(name).parts:
+                      raise SystemExit(f"Unsafe archive path: {name}")
+
+                  if name in excluded:
+                      skipped.append(name)
+                      continue
+
+                  if name.endswith(".apk-new"):
+                      skipped.append(name)
+                      continue
+
+                  if name.startswith("usr/share/aurora/feed/"):
+                      skipped.append(name)
+                      continue
+
+                  if (
+                      name.startswith("www/luci-static/aurora/images/")
+                      and name not in aurora_images
+                  ):
+                      skipped.append(name)
+                      continue
+
+                  if member.isdir():
+                      (destination / name).mkdir(
+                          parents=True, exist_ok=True
+                      )
+                      continue
+
+                  if not member.isfile():
+                      skipped.append(name)
+                      continue
+
+                  target = destination / name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+
+                  source = tar.extractfile(member)
+
+                  if source is None:
+                      continue
+
+                  with source, target.open("wb") as output:
+                      output.write(source.read())
+
+                  os.chmod(target, member.mode & 0o777)
+                  os.utime(
+                      target,
+                      (member.mtime, member.mtime)
+                  )
+
+                  restored.append(name)
+
+          print(f"Restored files: {len(restored)}")
+          print(f"Skipped files: {len(skipped)}")
+
+          print("\nRestored custom files:")
+          for name in restored:
+              if (
+                  name.startswith("etc/xinfc/")
+                  or name.startswith("etc/netshift/")
+                  or name.startswith("www/luci-static/aurora/images/")
+                  or name.startswith("usr/sbin/xinfc")
+                  or name.startswith("usr/bin/nfc")
+                  or name.startswith("etc/uci-defaults/")
+              ):
+                  print(name)
+
+          required = [
+              "etc/config/netshift",
+              "etc/config/sing-box",
+              "etc/sing-box/config.json",
+              "etc/crontabs/root",
+              "etc/init.d/nfc-sync",
+              "usr/bin/nfc-sync.sh",
+              "usr/sbin/xinfc-wsc",
+              "etc/xinfc/nfc_ndef_backup.bin",
+              "etc/xinfc/current.sha256",
+              "etc/uci-defaults/10_disable_services",
+              "www/luci-static/aurora/images/hacker.png",
+              "www/luci-static/aurora/images/photo_2026-11-26_14-47-26.jpg",
+          ]
+
+          missing = []
+
+          for name in required:
+              if not (destination / name).is_file():
+                  missing.append(name)
+
+          if missing:
+              raise SystemExit(
+                  "Missing required backup files:\n" +
+                  "\n".join(missing)
+              )
+
+          print("\nAll required user files restored.")
+          PY
+
+          chmod 755 imagebuilder/files/usr/bin/nfc-sync.sh
+          chmod 755 imagebuilder/files/usr/sbin/xinfc-wsc
+          chmod 755 imagebuilder/files/etc/init.d/nfc-sync
+
+          echo "User configuration restored."
+
+      # --------------------------------------------------
+      # VERIFY PANIC KILL
+      # --------------------------------------------------
+
+      - name: Verify NetShift Panic Kill
         run: |
           set -euo pipefail
-          FILES="imagebuilder/files"
-          rm -f "$FILES/etc/apk/world"
-          rm -f \
-            "$FILES/usr/bin/netshift" \
-            "$FILES/etc/init.d/netshift" \
-            "$FILES/usr/share/luci/menu.d/luci-app-netshift.json" \
-            "$FILES/usr/share/rpcd/acl.d/luci-app-netshift.json" \
-            "$FILES/usr/lib/lua/luci/i18n/netshift.ru.lmo"
-          rm -rf "$FILES/usr/lib/netshift"
-          if [ -d "$FILES/www/luci-static/resources/view" ]; then
-            find "$FILES/www/luci-static/resources/view" -maxdepth 1 -name 'netshift_*' -exec rm -rf {} +
-          fi
-          if [ -f "$FILES/etc/config/netshift" ]; then echo "NetShift configuration preserved."; fi
-          echo "Stale APK state and copied NetShift package files removed."
+
+          FILE="imagebuilder/files/etc/uci-defaults/10_disable_services"
+
+          test -s "$FILE"
+
+          grep -Fxq \
+            '/etc/init.d/sing-box disable' \
+            "$FILE"
+
+          grep -Fxq 'exit 0' "$FILE"
+
+          echo "Panic Kill preserved unchanged."
+
+      # --------------------------------------------------
+      # AURORA FEED
+      # --------------------------------------------------
 
       - name: Configure Aurora repository and signing keys
         run: |
           set -euo pipefail
+
           FILES="imagebuilder/files"
+
           mkdir -p imagebuilder/keys
+          mkdir -p "$FILES/etc/apk/keys"
           mkdir -p "$FILES/etc/apk/repositories.d"
-          AURORA_PEM="$FILES/usr/share/aurora/feed/eamonxg.pem"
-          test -s "$AURORA_PEM" || { echo "ERROR: EamonXG PEM key not found"; exit 1; }
-          install -Dm644 "$AURORA_PEM" "$FILES/etc/apk/keys/eamonxg.pem"
 
-          for DIR in "$FILES/etc/apk/keys" "$FILES/usr/share/aurora/feed"; do
-            if [ -d "$DIR" ]; then
-              find "$DIR" -maxdepth 1 -type f \( -name '*.pem' -o -name '*.pub' \) -exec cp -f {} imagebuilder/keys/ \;
-            fi
-          done
+          PUB="$FILES/usr/share/aurora/feed/eamonxg.pub"
+          PEM="$FILES/usr/share/aurora/feed/eamonxg.pem"
 
-          if ! find imagebuilder/keys -maxdepth 1 -type f -name '*.pub' | grep -q .; then
-            echo "ERROR: Aurora public signing key not found"; exit 1
-          fi
-          if ! find imagebuilder/keys -maxdepth 1 -type f -name '*.pem' | grep -q .; then
-            echo "ERROR: Aurora PEM signing key not found"; exit 1
-          fi
+          test -s "$PUB"
+          test -s "$PEM"
+
+          install -Dm644 "$PUB" \
+            imagebuilder/keys/eamonxg.pub
+
+          install -Dm644 "$PEM" \
+            imagebuilder/keys/eamonxg.pem
+
+          install -Dm644 "$PUB" \
+            "$FILES/etc/apk/keys/eamonxg.pub"
+
+          install -Dm644 "$PEM" \
+            "$FILES/etc/apk/keys/eamonxg.pem"
 
           TEMP_REPOSITORIES="$(mktemp)"
-          { printf '@aurora %s\n' "$AURORA_FEED"; cat imagebuilder/repositories; } > "$TEMP_REPOSITORIES"
-          mv "$TEMP_REPOSITORIES" imagebuilder/repositories
+
+          grep -vF "$AURORA_FEED" \
+            imagebuilder/repositories \
+            > "$TEMP_REPOSITORIES" || true
+
+          {
+            printf '@aurora %s\n' "$AURORA_FEED"
+            cat "$TEMP_REPOSITORIES"
+          } > imagebuilder/repositories
+
+          rm -f "$TEMP_REPOSITORIES"
 
           python3 - <<'PY'
           from pathlib import Path
-          root = Path("imagebuilder/files/etc/apk/repositories.d")
-          feed = "https://openwrt.eamonxg.fun/snapshots/apk/packages.adb"
-          root.mkdir(parents=True, exist_ok=True)
-          for path in root.glob("*.list"):
-              if path.name == "aurora.list": continue
-              lines = path.read_text(errors="replace").splitlines()
-              filtered = [line for line in lines if feed not in line]
-              if filtered != lines:
-                  path.write_text("\n".join(filtered) + ("\n" if filtered else ""))
-          (root / "aurora.list").write_text(f"@aurora {feed}\n")
-          PY
-          echo "Aurora repository configured."
-          find imagebuilder/keys -maxdepth 1 -type f -printf '%f\n'
 
-      - name: Download NetShift APK packages
+          root = Path(
+              "imagebuilder/files/etc/apk/repositories.d"
+          )
+
+          feed = (
+              "https://openwrt.eamonxg.fun/"
+              "snapshots/apk/packages.adb"
+          )
+
+          root.mkdir(parents=True, exist_ok=True)
+
+          for path in root.glob("*.list"):
+              if path.name == "aurora.list":
+                  continue
+
+              lines = path.read_text(
+                  errors="replace"
+              ).splitlines()
+
+              filtered = [
+                  line for line in lines
+                  if feed not in line
+              ]
+
+              if filtered != lines:
+                  path.write_text(
+                      "\n".join(filtered) +
+                      ("\n" if filtered else "")
+                  )
+
+          (root / "aurora.list").write_text(
+              f"@aurora {feed}\n"
+          )
+          PY
+
+          test -s imagebuilder/keys/eamonxg.pub
+          test -s imagebuilder/keys/eamonxg.pem
+
+          echo "Aurora repository and keys configured."
+
+      # --------------------------------------------------
+      # DOWNLOAD LATEST NETSHIFT APK RELEASE
+      # --------------------------------------------------
+
+      - name: Download latest stable NetShift packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p imagebuilder/packages
-          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/netshift-0.9.13-r1.apk" -o imagebuilder/packages/netshift-0.9.13-r1.apk
-          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/luci-app-netshift-0.9.13-r1.apk" -o imagebuilder/packages/luci-app-netshift-0.9.13-r1.apk
-          curl -fL --retry 3 "$NETSHIFT_RELEASE_URL/luci-i18n-netshift-ru-0.9.13.apk" -o /tmp/luci-i18n-netshift-ru.apk
-          mv /tmp/luci-i18n-netshift-ru.apk imagebuilder/packages/luci-i18n-netshift-ru-0.261212.32577.apk
 
-          test -s imagebuilder/packages/netshift-0.9.13-r1.apk
-          test -s imagebuilder/packages/luci-app-netshift-0.9.13-r1.apk
-          test -s imagebuilder/packages/luci-i18n-netshift-ru-0.261212.32577.apk
+          mkdir -p imagebuilder/packages
+
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$NETSHIFT_API" \
+            -o /tmp/netshift-release.json
+
+          NETSHIFT_TAG="$(
+            jq -r '.tag_name' /tmp/netshift-release.json
+          )"
+
+          test -n "$NETSHIFT_TAG"
+          test "$NETSHIFT_TAG" != "null"
+
+          echo "NetShift release: $NETSHIFT_TAG"
+
+          download_asset() {
+            local pattern="$1"
+            local output="$2"
+
+            local url
+
+            url="$(
+              jq -er \
+                --arg pattern "$pattern" \
+                '
+                [
+                  .assets[]
+                  | select(.name | test($pattern))
+                ]
+                | if length == 1
+                  then .[0].browser_download_url
+                  else error(
+                    "Expected exactly one asset: " +
+                    $pattern
+                  )
+                  end
+                ' /tmp/netshift-release.json
+            )"
+
+            curl -fL --retry 3 \
+              "$url" \
+              -o "imagebuilder/packages/$output"
+
+            test -s "imagebuilder/packages/$output"
+          }
+
+          download_asset \
+            '^netshift-.*\.apk$' \
+            netshift-latest.apk
+
+          download_asset \
+            '^luci-app-netshift-.*\.apk$' \
+            luci-app-netshift-latest.apk
+
+          download_asset \
+            '^luci-i18n-netshift-ru-.*\.apk$' \
+            luci-i18n-netshift-ru-latest.apk
+
+          echo "NETSHIFT_TAG=$NETSHIFT_TAG" >> "$GITHUB_ENV"
+
           echo "All three NetShift APK packages downloaded."
+
+      # --------------------------------------------------
+      # DOWNLOAD LATEST EXTENDED LITE ARM64
+      # --------------------------------------------------
+
+      - name: Download latest sing-box Extended Lite ARM64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$LITE_API" \
+            -o /tmp/lite-release.json
+
+          LITE_TAG="$(
+            jq -r '.tag_name' /tmp/lite-release.json
+          )"
+
+          test -n "$LITE_TAG"
+          test "$LITE_TAG" != "null"
+
+          echo "Extended Lite release: $LITE_TAG"
+
+          ASSET_URL="$(
+            jq -er \
+              --arg name "$LITE_ASSET" \
+              '
+              [
+                .assets[]
+                | select(.name == $name)
+              ]
+              | if length == 1
+                then .[0].browser_download_url
+                else error("ARM64 Lite asset not found")
+                end
+              ' /tmp/lite-release.json
+          )"
+
+          CHECKSUM_URL="$(
+            jq -er \
+              '
+              [
+                .assets[]
+                | select(.name == "sha256sums.txt")
+              ]
+              | if length == 1
+                then .[0].browser_download_url
+                else error("Checksum file not found")
+                end
+              ' /tmp/lite-release.json
+          )"
+
+          curl -fL --retry 3 \
+            "$ASSET_URL" \
+            -o /tmp/sing-box-extended-lite.tar.gz
+
+          curl -fL --retry 3 \
+            "$CHECKSUM_URL" \
+            -o /tmp/sing-box-extended-lite.sha256sums
+
+          EXPECTED="$(
+            awk -v file="$LITE_ASSET" '
+              {
+                name=$2
+                sub(/^\*/, "", name)
+
+                if (name == file) {
+                  print $1
+                  exit
+                }
+              }
+            ' /tmp/sing-box-extended-lite.sha256sums
+          )"
+
+          test -n "$EXPECTED"
+
+          echo "$EXPECTED  /tmp/sing-box-extended-lite.tar.gz" \
+            | sha256sum -c -
+
+          mkdir -p /tmp/sing-box-lite
+
+          tar -xzf /tmp/sing-box-extended-lite.tar.gz \
+            -C /tmp/sing-box-lite \
+            sing-box
+
+          test -x /tmp/sing-box-lite/sing-box
+
+          file /tmp/sing-box-lite/sing-box \
+            | grep -qi 'ARM aarch64'
+
+          LITE_VERSION="${LITE_TAG#v}"
+
+          strings /tmp/sing-box-lite/sing-box \
+            | grep -Fq "$LITE_VERSION"
+
+          install -Dm755 \
+            /tmp/sing-box-lite/sing-box \
+            imagebuilder/files/usr/libexec/sing-box-core
+
+          echo "LITE_TAG=$LITE_TAG" >> "$GITHUB_ENV"
+
+          echo "Extended Lite ARM64 verified and installed."
+
+      # --------------------------------------------------
+      # GENERATE PACKAGE LIST
+      # --------------------------------------------------
 
       - name: Generate complete package list
         run: |
           set -euo pipefail
+
           python3 - <<'PY'
           from pathlib import Path
+          import re
+
           source = Path("packages.txt")
           output = Path("/tmp/packages.list")
-          excluded = {"base-files", "kernel", "libc"}
-          aurora = {"luci-app-aurora-config","luci-i18n-aurora-config-ru","luci-theme-aurora","luci-mod-dashboard","luci-i18n-dashboard-ru"}
-          netshift = {"netshift","luci-app-netshift","luci-i18n-netshift-ru"}
+
+          excluded = {
+              "base-files",
+              "kernel",
+              "libc",
+          }
+
+          aurora = {
+              "luci-app-aurora-config",
+              "luci-i18n-aurora-config-ru",
+              "luci-theme-aurora",
+              "luci-mod-dashboard",
+              "luci-i18n-dashboard-ru",
+          }
+
+          required = {
+              "netshift",
+              "luci-app-netshift",
+              "luci-i18n-netshift-ru",
+              "sing-box",
+              "i2c-tools",
+              "kmod-i2c-core",
+              "libi2c",
+              "libstdcpp6",
+          }
 
           packages = set()
-          for line_number, line in enumerate(source.read_text().splitlines(), start=1):
+
+          for line_number, line in enumerate(
+              source.read_text().splitlines(), 1
+          ):
               line = line.strip()
+
               if not line or line.startswith("#"):
                   continue
-              # Убираем хвост ><hash>=, если он есть
-              entry = line.split('>')[0].strip()
-              if not entry:
-                  continue
-              # Версий в файле нет — считаем строку именем пакета как есть
-              name = entry
-              if name not in excluded:
-                  packages.add(name)
 
-          packages.update(aurora)
-          packages.update(netshift)
+              if not re.fullmatch(
+                  r"[A-Za-z0-9+_.-]+", line
+              ):
+                  raise SystemExit(
+                      f"Invalid package entry at line "
+                      f"{line_number}: {line}"
+                  )
+
+              if line not in excluded:
+                  packages.add(line)
+
+          missing = required - packages
+
+          if missing:
+              raise SystemExit(
+                  "Required packages missing from packages.txt: "
+                  + ", ".join(sorted(missing))
+              )
 
           result = []
-          for name in sorted(packages):
-              if name in aurora: result.append(f"{name}@aurora")
-              else: result.append(name)
 
-          output.write_text("\n".join(result) + "\n")
+          for name in sorted(packages):
+              if name in aurora:
+                  result.append(f"{name}@aurora")
+              else:
+                  result.append(name)
+
+          output.write_text(
+              "\n".join(result) + "\n"
+          )
+
           print(f"Generated {len(result)} package entries.")
-          print("=== Generated package list ===")
-          print("\n".join(result))
-          if "libnghttp2-14" not in packages:
-              raise SystemExit("ERROR: libnghttp2-14 missing")
-          print("\nPackage list generated successfully.")
+
+          for name in result:
+              print(name)
+
+          print("Package list verified.")
           PY
+
+      # --------------------------------------------------
+      # VERIFY PROFILE
+      # --------------------------------------------------
 
       - name: Verify ImageBuilder device profile
         working-directory: imagebuilder
         run: |
           set -euo pipefail
+
           make info > /tmp/imagebuilder-info.txt
-          if ! grep -Fq "$PROFILE" /tmp/imagebuilder-info.txt; then
+
+          if ! grep -Fq "$PROFILE" \
+            /tmp/imagebuilder-info.txt; then
+
             echo "ERROR: Profile not found: $PROFILE"
+
             cat /tmp/imagebuilder-info.txt
+
             exit 1
           fi
+
           echo "Verified profile: $PROFILE"
+
+      # --------------------------------------------------
+      # BUILD
+      # --------------------------------------------------
 
       - name: Build firmware image
         working-directory: imagebuilder
         run: |
           set -euo pipefail
-          PACKAGES="$(tr '\n' ' ' < /tmp/packages.list) -sing-box"
-          echo "Building firmware for $PROFILE"
+
+          PACKAGES="$(
+            tr '\n' ' ' < /tmp/packages.list
+          )"
+
+          echo "================================"
+          echo "OpenWrt: $OPENWRT_VERSION"
+          echo "Target: $TARGET"
+          echo "Profile: $PROFILE"
+          echo "NetShift: $NETSHIFT_TAG"
+          echo "Extended Lite: $LITE_TAG"
+          echo "================================"
+
           echo "Package count: $(wc -l < /tmp/packages.list)"
-          make image PROFILE="$PROFILE" PACKAGES="$PACKAGES" FILES="files" V=s
+
+          echo "Local NetShift APK packages:"
+          ls -lh packages/*.apk
+
+          echo "Extended Lite core:"
+          ls -lh files/usr/libexec/sing-box-core
+
+          make image \
+            PROFILE="$PROFILE" \
+            PACKAGES="$PACKAGES" \
+            FILES="files" \
+            V=s
+
+      # --------------------------------------------------
+      # VERIFY FIRMWARE
+      # --------------------------------------------------
 
       - name: Verify generated firmware
         run: |
           set -euo pipefail
-          IMAGE="$(find imagebuilder/bin/targets/mediatek/filogic -maxdepth 1 -type f -name '*ax3000t*squashfs-sysupgrade.bin' -print -quit)"
+
+          IMAGE="$(
+            find imagebuilder/bin/targets/mediatek/filogic \
+              -maxdepth 1 \
+              -type f \
+              -name '*ax3000t*squashfs-sysupgrade.bin' \
+              -print -quit
+          )"
+
           if [ -z "$IMAGE" ]; then
             echo "ERROR: AX3000T sysupgrade image not found"
-            find imagebuilder/bin/targets/mediatek/filogic -maxdepth 1 -type f -print
+
+            find imagebuilder/bin/targets/mediatek/filogic \
+              -maxdepth 1 \
+              -type f \
+              -print
+
             exit 1
           fi
+
           echo "Firmware image: $IMAGE"
 
           mkdir -p /tmp/ax3000t-check
-          ROOT_MEMBER="$(tar -tf "$IMAGE" | grep -E '(^|/)root$' | head -n 1 || true)"
-          if [ -z "$ROOT_MEMBER" ]; then echo "ERROR: Root filesystem not found"; exit 1; fi
-          tar -xOf "$IMAGE" "$ROOT_MEMBER" > /tmp/ax3000t-check/root.squashfs
-          sudo unsquashfs -d /tmp/ax3000t-check/rootfs /tmp/ax3000t-check/root.squashfs
+
+          ROOT_MEMBER="$(
+            tar -tf "$IMAGE" \
+              | awk '
+                $0 == "root" || $0 ~ /\/root$/ {
+                  print
+                  exit
+                }
+              '
+          )"
+
+          if [ -z "$ROOT_MEMBER" ]; then
+            echo "ERROR: Root filesystem not found in sysupgrade image"
+            tar -tf "$IMAGE"
+            exit 1
+          fi
+
+          tar -xOf "$IMAGE" "$ROOT_MEMBER" \
+            > /tmp/ax3000t-check/root.squashfs
+
+          sudo unsquashfs \
+            -d /tmp/ax3000t-check/rootfs \
+            /tmp/ax3000t-check/root.squashfs
 
           ROOT="/tmp/ax3000t-check/rootfs"
           APK_DB="$ROOT/lib/apk/db/installed"
-          test -s "$APK_DB" || { echo "ERROR: APK installed database missing"; exit 1; }
 
-          echo "=== Verify Sing-box Extended Lite ==="
-          test -x "$ROOT/usr/bin/sing-box" || { echo "ERROR: sing-box binary missing"; exit 1; }
-          ACTUAL_HASH="$(sha256sum "$ROOT/usr/bin/sing-box" | awk '{print $1}')"
-          if [ "$ACTUAL_HASH" != "$SINGBOX_SHA256" ]; then
-            echo "ERROR: Sing-box Extended Lite checksum mismatch"
-            echo "Expected: $SINGBOX_SHA256"; echo "Actual:   $ACTUAL_HASH"; exit 1
-          fi
-          echo "Sing-box Extended Lite verified."
+          test -s "$APK_DB"
 
-          echo "=== Verify installed APK package records ==="
+          # ----------------------------------------------
+          # EXTENDED LITE
+          # ----------------------------------------------
+
+          echo "===== Extended Lite ====="
+
+          CORE="$ROOT/usr/libexec/sing-box-core"
+
+          test -x "$CORE"
+
+          file "$CORE" | grep -qi 'ARM aarch64'
+
+          strings "$CORE" | grep -Fq "${LITE_TAG#v}"
+
+          test -x "$ROOT/usr/bin/sing-box"
+
+          grep -Fq \
+            '/usr/libexec/sing-box-core' \
+            "$ROOT/usr/bin/sing-box"
+
+          echo "Extended Lite core verified."
+
+          # ----------------------------------------------
+          # PACKAGE DATABASE
+          # ----------------------------------------------
+
+          echo "===== Installed APK packages ====="
+
           while IFS= read -r SPEC; do
             [ -n "$SPEC" ] || continue
+
             PACKAGE="${SPEC%%@*}"
-            if ! grep -Fqx "P:$PACKAGE" "$APK_DB"; then echo "ERROR: Package not registered: $PACKAGE"; exit 1; fi
+
+            if ! grep -Fqx "P:$PACKAGE" "$APK_DB"; then
+              echo "ERROR: Package not registered: $PACKAGE"
+              exit 1
+            fi
+
             echo "OK: $PACKAGE"
+
           done < /tmp/packages.list
 
-          echo "=== Verify NetShift files ==="
-          for FILE in usr/bin/netshift etc/init.d/netshift usr/share/luci/menu.d/luci-app-netshift.json usr/share/rpcd/acl.d/luci-app-netshift.json; do
-            if [ ! -e "$ROOT/$FILE" ]; then echo "ERROR: NetShift file missing: $FILE"; exit 1; fi
+          # ----------------------------------------------
+          # NETSHIFT
+          # ----------------------------------------------
+
+          echo "===== NetShift ====="
+
+          for FILE in \
+            usr/bin/netshift \
+            etc/init.d/netshift \
+            usr/share/luci/menu.d/luci-app-netshift.json \
+            usr/share/rpcd/acl.d/luci-app-netshift.json
+          do
+            test -e "$ROOT/$FILE" || {
+              echo "ERROR: NetShift file missing: $FILE"
+              exit 1
+            }
+
             echo "OK: $FILE"
           done
 
-          echo "=== Verify Aurora packages ==="
-          for PACKAGE in luci-app-aurora-config luci-i18n-aurora-config-ru luci-theme-aurora luci-mod-dashboard luci-i18n-dashboard-ru; do
-            grep -Fqx "P:$PACKAGE" "$APK_DB" || { echo "ERROR: Aurora package not registered: $PACKAGE"; exit 1; }
+          # ----------------------------------------------
+          # AURORA
+          # ----------------------------------------------
+
+          echo "===== Aurora ====="
+
+          for PACKAGE in \
+            luci-app-aurora-config \
+            luci-i18n-aurora-config-ru \
+            luci-theme-aurora \
+            luci-mod-dashboard \
+            luci-i18n-dashboard-ru
+          do
+            grep -Fqx "P:$PACKAGE" "$APK_DB" || {
+              echo "ERROR: Aurora package missing: $PACKAGE"
+              exit 1
+            }
+
+            grep -Fq "${PACKAGE}@aurora" "$ROOT/etc/apk/world" || {
+              echo "ERROR: Aurora package not pinned to Aurora feed: $PACKAGE"
+              exit 1
+            }
+
             echo "OK: $PACKAGE"
           done
 
-          echo "=== Verify Aurora repository ==="
-          AURORA_LIST="$ROOT/etc/apk/repositories.d/aurora.list"
-          test -s "$AURORA_LIST" || { echo "ERROR: Aurora repository configuration missing"; exit 1; }
-          grep -Fq "@aurora $AURORA_FEED" "$AURORA_LIST" || { echo "ERROR: Aurora tagged feed not configured"; cat "$AURORA_LIST"; exit 1; }
-          echo "Aurora feed verified."
+          test -s "$ROOT/etc/apk/repositories.d/aurora.list"
 
-          echo "=== Verify Aurora world entries ==="
-          WORLD="$ROOT/etc/apk/world"
-          test -s "$WORLD" || { echo "ERROR: APK world file missing"; exit 1; }
-          for PACKAGE in luci-app-aurora-config luci-i18n-aurora-config-ru luci-theme-aurora luci-mod-dashboard luci-i18n-dashboard-ru; do
-            if ! grep -Fq "${PACKAGE}@aurora" "$WORLD"; then echo "ERROR: Aurora package is not pinned to Aurora feed: $PACKAGE"; cat "$WORLD"; exit 1; fi
+          grep -Fq \
+            "@aurora $AURORA_FEED" \
+            "$ROOT/etc/apk/repositories.d/aurora.list"
+
+          test -s "$ROOT/etc/apk/keys/eamonxg.pub"
+          test -s "$ROOT/etc/apk/keys/eamonxg.pem"
+
+          echo "Aurora repository verified."
+
+          # ----------------------------------------------
+          # USER CONFIGURATION
+          # ----------------------------------------------
+
+          echo "===== User configuration ====="
+
+          for FILE in \
+            etc/config/netshift \
+            etc/config/sing-box \
+            etc/sing-box/config.json \
+            etc/crontabs/root \
+            etc/init.d/nfc-sync \
+            usr/bin/nfc-sync.sh \
+            usr/sbin/xinfc-wsc \
+            etc/xinfc/nfc_ndef_backup.bin \
+            etc/xinfc/current.sha256 \
+            www/luci-static/aurora/images/hacker.png \
+            www/luci-static/aurora/images/photo_2026-11-26_14-47-26.jpg
+          do
+            test -s "$ROOT/$FILE" || {
+              echo "ERROR: User file missing: $FILE"
+              exit 1
+            }
+
+            echo "OK: $FILE"
           done
-          echo "Aurora world entries verified."
 
-          echo "=== Verify preserved configuration ==="
-          if [ -f "$ROOT/etc/config/netshift" ]; then echo "NetShift configuration preserved."; else echo "WARNING: /etc/config/netshift not found"; fi
-          if [ -f "$ROOT/etc/crontabs/root" ]; then
-            if grep -Fq "0 5 * * * /sbin/reboot" "$ROOT/etc/crontabs/root"; then echo "Daily 05:00 reboot cron entry preserved."; else echo "WARNING: Daily 05:00 reboot entry not found."; fi
-          else echo "WARNING: root crontab not found."; fi
+          # ----------------------------------------------
+          # PANIC KILL
+          # ----------------------------------------------
 
-          echo "=== Image verification complete ==="
-          sha256sum "$IMAGE" | tee /tmp/ax3000t-image.sha256
-          echo "$IMAGE" > /tmp/ax3000t-image-path
+          echo "===== Panic Kill ====="
+
+          PANIC="$ROOT/etc/uci-defaults/10_disable_services"
+
+          test -s "$PANIC"
+
+          grep -Fxq \
+            '/etc/init.d/sing-box disable' \
+            "$PANIC"
+
+          grep -Fxq 'exit 0' "$PANIC"
+
+          echo "Panic Kill preserved."
+
+          # ----------------------------------------------
+          # NETSHIFT DATA
+          # ----------------------------------------------
+
+          echo "===== NetShift data ====="
+
+          test -d "$ROOT/etc/netshift/subscriptions"
+          test -d "$ROOT/etc/netshift/snapshots"
+
+          find "$ROOT/etc/netshift/subscriptions" \
+            -type f | grep -q .
+
+          find "$ROOT/etc/netshift/snapshots" \
+            -type f | grep -q .
+
+          test ! -e "$ROOT/etc/netshift/sing-box-pkg-pin"
+          test ! -e "$ROOT/etc/netshift/core-version.cache"
+
+          echo "NetShift subscriptions and snapshots verified."
+
+          # ----------------------------------------------
+          # CRON
+          # ----------------------------------------------
+
+          echo "===== Cron ====="
+
+          CRON="$ROOT/etc/crontabs/root"
+
+          grep -Fq \
+            '/usr/bin/netshift list_update' \
+            "$CRON"
+
+          grep -Fq \
+            '/usr/bin/netshift subscription_update 1h' \
+            "$CRON"
+
+          grep -Fq \
+            '/usr/bin/netshift auto_update scheduled' \
+            "$CRON"
+
+          echo "NetShift cron entries verified."
+
+          # ----------------------------------------------
+          # FINAL
+          # ----------------------------------------------
+
+          echo "===== Build information ====="
+
+          {
+            echo "OpenWrt: $OPENWRT_VERSION"
+            echo "Target: $TARGET"
+            echo "Profile: $PROFILE"
+            echo "NetShift: $NETSHIFT_TAG"
+            echo "Extended Lite: $LITE_TAG"
+            echo "Architecture: aarch64"
+            echo "Aurora feed: $AURORA_FEED"
+            echo "Image: $IMAGE"
+          } | tee /tmp/ax3000t-build-info.txt
+
+          sha256sum "$IMAGE" \
+            | tee /tmp/ax3000t-image.sha256
+
+          echo "$IMAGE" \
+            > /tmp/ax3000t-image-path
+
+          echo "================================"
+          echo "ALL FIRMWARE CHECKS PASSED"
+          echo "================================"
+
+      # --------------------------------------------------
+      # UPLOAD ARTIFACT
+      # --------------------------------------------------
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: xiaomi-ax3000t-openwrt-25.12.6
           path: |
-            ${{ github.workspace }}/imagebuilder/bin/targets/mediatek/filogic/*ax3000t*squashfs-sysupgrade.bin
-            ${{ github.workspace }}/imagebuilder/bin/targets/mediatek/filogic/*ax3000t*.manifest
+            imagebuilder/bin/targets/mediatek/filogic/*ax3000t*squashfs-sysupgrade.bin
+            imagebuilder/bin/targets/mediatek/filogic/*ax3000t*.manifest
             /tmp/ax3000t-image.sha256
+            /tmp/ax3000t-build-info.txt
           if-no-files-found: error
           retention-days: 30
