@@ -1,3 +1,4 @@
+
 name: Build Xiaomi AX3000T firmware
 
 on:
@@ -1134,15 +1135,15 @@ jobs:
 
           CRON="$ROOT/etc/crontabs/root"
 
-          grep -Fq \
+          sudo grep -Fq \
             '/usr/bin/netshift list_update' \
             "$CRON"
 
-          grep -Fq \
+          sudo grep -Fq \
             '/usr/bin/netshift subscription_update 1h' \
             "$CRON"
 
-          grep -Fq \
+          sudo grep -Fq \
             '/usr/bin/netshift auto_update scheduled' \
             "$CRON"
 
