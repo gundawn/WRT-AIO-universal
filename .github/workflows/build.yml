@@ -1,4 +1,3 @@
-
 name: Build Xiaomi AX3000T firmware
 
 on:
@@ -169,9 +168,6 @@ jobs:
                       skipped.append(name)
                       continue
 
-                  # Aurora signing keys are supplied separately.
-                  # They are not required in the backup archive.
-
                   if (
                       name.startswith(
                           "www/luci-static/aurora/images/"
@@ -212,11 +208,6 @@ jobs:
 
           print(f"Restored files: {len(restored)}")
           print(f"Skipped files: {len(skipped)}")
-
-          print("\nAurora feed files:")
-          for name in restored:
-              if name.startswith("usr/share/aurora/feed/"):
-                  print(name)
 
           print("\nCustom files:")
           for name in restored:
@@ -265,6 +256,7 @@ jobs:
           chmod 755 imagebuilder/files/usr/bin/nfc-sync.sh
           chmod 755 imagebuilder/files/usr/sbin/xinfc-wsc
           chmod 755 imagebuilder/files/etc/init.d/nfc-sync
+          chmod 755 imagebuilder/files/etc/uci-defaults/10_disable_services
 
           echo "User configuration restored."
 
@@ -284,7 +276,9 @@ jobs:
             '/etc/init.d/sing-box disable' \
             "$FILE"
 
-          echo "Panic Kill preserved."
+          test -x "$FILE"
+
+          echo "Panic Kill preserved and executable."
 
       # --------------------------------------------------
       # AURORA FEED AND SIGNING KEY
@@ -433,6 +427,21 @@ jobs:
 
           mkdir -p imagebuilder/packages
 
+          echo "===== DOWNLOAD APK V3 METADATA PARSER ====="
+
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/7Ji/adumpk/master/adumpk.py" \
+            -o /tmp/adumpk.py
+
+          test -s /tmp/adumpk.py
+
+          python3 /tmp/adumpk.py --help \
+            > /tmp/adumpk-help.txt
+
+          echo "APK v3 parser ready."
+
+          echo "===== DOWNLOAD NETSHIFT RELEASE INFO ====="
+
           curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -440,7 +449,7 @@ jobs:
             -o /tmp/netshift-release.json
 
           NETSHIFT_TAG="$(
-            jq -r '.tag_name' \
+            jq -er '.tag_name' \
               /tmp/netshift-release.json
           )"
 
@@ -456,10 +465,11 @@ jobs:
             local name
             local url
             local downloaded
+            local metadata_json
             local pkgname
             local pkgver
+            local pkgarch
             local expected
-            local metadata
 
             matches="$(
               jq -r \
@@ -479,7 +489,7 @@ jobs:
             )"
 
             if [ "$count" -ne 1 ]; then
-              echo "Expected exactly one NetShift asset matching: $pattern"
+              echo "ERROR: Expected exactly one NetShift asset matching: $pattern"
               jq -r '.assets[].name' /tmp/netshift-release.json
               exit 1
             fi
@@ -490,7 +500,9 @@ jobs:
             test -n "$url"
 
             downloaded="/tmp/$name"
+            metadata_json="/tmp/${name}.json"
 
+            echo
             echo "Downloading release asset: $name"
 
             curl -fL --retry 3 \
@@ -499,69 +511,25 @@ jobs:
 
             test -s "$downloaded"
 
-            # Read the actual APK metadata instead of trusting
-            # the GitHub release asset filename.
-            metadata="$(
-              python3 - "$downloaded" <<'PY'
-          import sys
-          import tarfile
+            echo "Reading APK v3 metadata..."
 
-          archive = sys.argv[1]
+            python3 /tmp/adumpk.py \
+              "$downloaded" \
+              --json "$metadata_json"
 
-          with tarfile.open(archive, "r:gz") as tar:
-              member = next(
-                  (
-                      item for item in tar.getmembers()
-                      if item.name == ".PKGINFO"
-                      or item.name.endswith("/.PKGINFO")
-                  ),
-                  None
-              )
+            test -s "$metadata_json"
 
-              if member is None:
-                  raise SystemExit(
-                      "APK archive does not contain .PKGINFO"
-                  )
-
-              stream = tar.extractfile(member)
-
-              if stream is None:
-                  raise SystemExit(
-                      "Cannot read APK .PKGINFO"
-                  )
-
-              content = stream.read().decode(
-                  "utf-8",
-                  errors="replace"
-              )
-
-          values = {}
-
-          for line in content.splitlines():
-              if " = " not in line:
-                  continue
-
-              key, value = line.split(" = ", 1)
-
-              if key in ("pkgname", "pkgver", "arch"):
-                  values[key] = value.strip()
-
-          if not values.get("pkgname"):
-              raise SystemExit("APK pkgname is missing")
-
-          if not values.get("pkgver"):
-              raise SystemExit("APK pkgver is missing")
-
-          print(
-              values["pkgname"] + "\t"
-              + values["pkgver"] + "\t"
-              + values.get("arch", "unknown")
-          )
-          PY
+            pkgname="$(
+              jq -er '.pkginfo.name' "$metadata_json"
             )"
 
-            IFS=$'\t' read -r pkgname pkgver pkgarch \
-              <<< "$metadata"
+            pkgver="$(
+              jq -er '.pkginfo.version' "$metadata_json"
+            )"
+
+            pkgarch="$(
+              jq -r '.pkginfo.arch // "unknown"' "$metadata_json"
+            )"
 
             test -n "$pkgname"
             test -n "$pkgver"
@@ -571,10 +539,10 @@ jobs:
             echo "APK package: $pkgname"
             echo "APK version: $pkgver"
             echo "APK architecture: $pkgarch"
-            echo "Local filename: $expected"
+            echo "ImageBuilder filename: $expected"
 
             if [ -e "imagebuilder/packages/$expected" ]; then
-              echo "Duplicate APK filename: $expected"
+              echo "ERROR: Duplicate APK filename: $expected"
               exit 1
             fi
 
@@ -584,7 +552,7 @@ jobs:
 
             test -s "imagebuilder/packages/$expected"
 
-            echo "Installed into local package directory: $expected"
+            echo "Successfully added: $expected"
           }
 
           download_asset '^netshift-.*\.apk$'
@@ -594,40 +562,32 @@ jobs:
           echo "NETSHIFT_TAG=$NETSHIFT_TAG" >> "$GITHUB_ENV"
 
           echo
-          echo "Final local NetShift APK repository:"
+          echo "===== FINAL LOCAL NETSHIFT APK REPOSITORY ====="
+
           ls -lh imagebuilder/packages/
 
           echo
-          echo "Verified APK metadata:"
+          echo "===== VERIFY APK METADATA ====="
+
           for package in imagebuilder/packages/*.apk; do
-            echo "===== $package ====="
+            metadata_json="/tmp/verify-$(basename "$package").json"
 
-            python3 - "$package" <<'PY'
-          import sys
-          import tarfile
+            echo
+            echo "===== $(basename "$package") ====="
 
-          with tarfile.open(sys.argv[1], "r:gz") as tar:
-              member = next(
-                  item for item in tar.getmembers()
-                  if item.name == ".PKGINFO"
-                  or item.name.endswith("/.PKGINFO")
-              )
+            python3 /tmp/adumpk.py \
+              "$package" \
+              --json "$metadata_json" \
+              > /dev/null
 
-              stream = tar.extractfile(member)
-
-              if stream is None:
-                  raise SystemExit("Cannot read .PKGINFO")
-
-              for line in stream.read().decode(
-                  "utf-8",
-                  errors="replace"
-              ).splitlines():
-                  if line.startswith(
-                      ("pkgname = ", "pkgver = ", "arch = ")
-                  ):
-                      print(line)
-          PY
+            jq -r '
+              .pkginfo
+              | "Package:  \(.name)\nVersion:  \(.version)\nArch:     \(.arch)"
+            ' "$metadata_json"
           done
+
+          echo
+          echo "NetShift APK download and verification completed."
 
       # --------------------------------------------------
       # DOWNLOAD EXTENDED LITE ARM64
@@ -646,7 +606,7 @@ jobs:
             -o /tmp/lite-release.json
 
           LITE_TAG="$(
-            jq -r '.tag_name' \
+            jq -er '.tag_name' \
               /tmp/lite-release.json
           )"
 
@@ -665,7 +625,7 @@ jobs:
               | select(
                   .name
                   | test(
-                      "(arm64|aarch64).*compressed.*\\.tar\\.gz$";
+                      "(arm64|aarch64).*\\.tar\\.gz$";
                       "i"
                     )
                 )
@@ -681,7 +641,7 @@ jobs:
           )"
 
           if [ "$ASSET_COUNT" -ne 1 ]; then
-            echo "Could not uniquely select compressed ARM64 asset."
+            echo "ERROR: Could not uniquely select compressed ARM64 asset."
             printf '%s\n' "$ASSET_MATCHES"
             exit 1
           fi
@@ -728,7 +688,7 @@ jobs:
           )"
 
           if [ -z "$EXPECTED" ]; then
-            echo "Checksum for $ASSET_NAME not found."
+            echo "ERROR: Checksum for $ASSET_NAME not found."
             cat /tmp/sing-box-extended-lite.sha256sums
             exit 1
           fi
@@ -748,7 +708,7 @@ jobs:
           )"
 
           if [ -z "$MEMBER" ]; then
-            echo "sing-box binary not found in archive."
+            echo "ERROR: sing-box binary not found in archive."
             tar -tzf /tmp/sing-box-extended-lite.tar.gz
             exit 1
           fi
@@ -1106,6 +1066,7 @@ jobs:
           PANIC="$ROOT/etc/uci-defaults/10_disable_services"
 
           test -s "$PANIC"
+          test -x "$PANIC"
 
           grep -Fxq \
             '/etc/init.d/sing-box disable' \
@@ -1129,6 +1090,18 @@ jobs:
             -type f | grep -q .
 
           echo "NetShift subscriptions and snapshots verified."
+
+          # ----------------------------------------------
+          # NFC EXECUTABLES
+          # ----------------------------------------------
+
+          echo "===== NFC EXECUTABLES ====="
+
+          test -x "$ROOT/usr/bin/nfc-sync.sh"
+          test -x "$ROOT/usr/sbin/xinfc-wsc"
+          test -x "$ROOT/etc/init.d/nfc-sync"
+
+          echo "NFC executables verified."
 
           # ----------------------------------------------
           # CRON
