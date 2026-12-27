@@ -599,6 +599,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "===== GET RELEASE INFORMATION ====="
+
           curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -615,42 +617,38 @@ jobs:
 
           echo "Extended Lite release: $LITE_TAG"
 
+          echo
           echo "Available release assets:"
+
           jq -r '.assets[].name' \
             /tmp/lite-release.json
 
-          ASSET_MATCHES="$(
-            jq -r '
-              .assets[]
-              | select(
-                  .name
-                  | test(
-                      "(arm64|aarch64).*\\.tar\\.gz$";
-                      "i"
-                    )
-                )
-              | [.name, .browser_download_url]
-              | @tsv
-            ' /tmp/lite-release.json
+          echo
+          echo "===== SELECT ARM64 COMPRESSED ARCHIVE ====="
+
+          ASSET_NAME="sing-box-extended-lite-linux-arm64-compressed.tar.gz"
+
+          ASSET_URL="$(
+            jq -er \
+              --arg name "$ASSET_NAME" \
+              '
+              [
+                .assets[]
+                | select(.name == $name)
+              ]
+              | if length == 1
+                then .[0].browser_download_url
+                else error("Expected exactly one ARM64 compressed archive")
+                end
+              ' /tmp/lite-release.json
           )"
 
-          ASSET_COUNT="$(
-            printf '%s\n' "$ASSET_MATCHES" \
-              | sed '/^$/d' \
-              | wc -l
-          )"
-
-          if [ "$ASSET_COUNT" -ne 1 ]; then
-            echo "ERROR: Could not uniquely select compressed ARM64 asset."
-            printf '%s\n' "$ASSET_MATCHES"
-            exit 1
-          fi
-
-          IFS=$'\t' read -r ASSET_NAME ASSET_URL \
-            <<< "$ASSET_MATCHES"
-
-          test -n "$ASSET_NAME"
           test -n "$ASSET_URL"
+
+          echo "Selected asset: $ASSET_NAME"
+
+          echo
+          echo "===== GET SHA256 CHECKSUM FILE ====="
 
           CHECKSUM_URL="$(
             jq -er '
@@ -660,7 +658,7 @@ jobs:
               ]
               | if length == 1
                 then .[0].browser_download_url
-                else error("Checksum file not found")
+                else error("Checksum file not found or duplicated")
                 end
             ' /tmp/lite-release.json
           )"
@@ -672,6 +670,12 @@ jobs:
           curl -fL --retry 3 \
             "$CHECKSUM_URL" \
             -o /tmp/sing-box-extended-lite.sha256sums
+
+          test -s /tmp/sing-box-extended-lite.tar.gz
+          test -s /tmp/sing-box-extended-lite.sha256sums
+
+          echo
+          echo "===== VERIFY SHA256 ====="
 
           EXPECTED="$(
             awk -v file="$ASSET_NAME" '
@@ -688,13 +692,16 @@ jobs:
           )"
 
           if [ -z "$EXPECTED" ]; then
-            echo "ERROR: Checksum for $ASSET_NAME not found."
+            echo "ERROR: SHA256 checksum not found for $ASSET_NAME"
             cat /tmp/sing-box-extended-lite.sha256sums
             exit 1
           fi
 
           echo "$EXPECTED  /tmp/sing-box-extended-lite.tar.gz" \
             | sha256sum -c -
+
+          echo
+          echo "===== FIND SING-BOX BINARY ====="
 
           MEMBER="$(
             tar -tzf /tmp/sing-box-extended-lite.tar.gz \
@@ -708,10 +715,15 @@ jobs:
           )"
 
           if [ -z "$MEMBER" ]; then
-            echo "ERROR: sing-box binary not found in archive."
+            echo "ERROR: sing-box binary not found."
             tar -tzf /tmp/sing-box-extended-lite.tar.gz
             exit 1
           fi
+
+          echo "Binary archive member: $MEMBER"
+
+          echo
+          echo "===== EXTRACT BINARY ====="
 
           tar -xOf \
             /tmp/sing-box-extended-lite.tar.gz \
@@ -720,18 +732,29 @@ jobs:
 
           chmod 755 /tmp/sing-box-lite
 
+          test -s /tmp/sing-box-lite
+
+          echo
+          echo "===== VERIFY ARM64 ARCHITECTURE ====="
+
           file /tmp/sing-box-lite
 
           file /tmp/sing-box-lite \
             | grep -qi 'ARM aarch64'
 
+          echo
+          echo "===== INSTALL EXTENDED LITE CORE ====="
+
           install -Dm755 \
             /tmp/sing-box-lite \
             imagebuilder/files/usr/libexec/sing-box-core
 
+          test -x imagebuilder/files/usr/libexec/sing-box-core
+
           echo "LITE_TAG=$LITE_TAG" >> "$GITHUB_ENV"
 
-          echo "Extended Lite ARM64 installed."
+          echo
+          echo "Extended Lite successfully installed."
 
           ls -lh \
             imagebuilder/files/usr/libexec/sing-box-core
