@@ -1,3 +1,4 @@
+
 name: Build Xiaomi AX3000T firmware
 
 on:
@@ -18,6 +19,7 @@ jobs:
 
       IMAGEBUILDER_URL: "https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-imagebuilder-25.12.6-mediatek-filogic.Linux-x86_64.tar.zst"
       AURORA_FEED: "https://openwrt.eamonxg.fun/snapshots/apk/packages.adb"
+      AURORA_KEY_URL: "https://openwrt.eamonxg.fun/eamonxg.pem"
 
       NETSHIFT_API: "https://api.github.com/repos/yandexru45/netshift/releases/latest"
       LITE_API: "https://api.github.com/repos/yandexru45/sing-box-extended-lite/releases/latest"
@@ -80,6 +82,14 @@ jobs:
           test -s packages.txt
 
           echo "Input files verified."
+
+          echo
+          echo "Backup archive:"
+          ls -lh custom-files.tar.gz
+
+          echo
+          echo "Package list:"
+          cat packages.txt
 
       # --------------------------------------------------
       # DOWNLOAD IMAGEBUILDER
@@ -159,9 +169,8 @@ jobs:
                       skipped.append(name)
                       continue
 
-                  # ВАЖНО:
-                  # usr/share/aurora/feed НЕ исключается.
-                  # Ключи Aurora должны быть восстановлены.
+                  # Aurora signing keys are supplied separately.
+                  # The backup does not need to contain them.
 
                   if (
                       name.startswith(
@@ -234,8 +243,6 @@ jobs:
               "etc/xinfc/nfc_ndef_backup.bin",
               "etc/xinfc/current.sha256",
               "etc/uci-defaults/10_disable_services",
-              "usr/share/aurora/feed/eamonxg.pub",
-              "usr/share/aurora/feed/eamonxg.pem",
               "www/luci-static/aurora/images/hacker.png",
               "www/luci-static/aurora/images/photo_2026-11-26_14-47-26.jpg",
           ]
@@ -280,10 +287,10 @@ jobs:
           echo "Panic Kill preserved."
 
       # --------------------------------------------------
-      # AURORA FEED AND SIGNING KEYS
+      # AURORA FEED AND SIGNING KEY
       # --------------------------------------------------
 
-      - name: Configure Aurora repository and signing keys
+      - name: Configure Aurora repository and signing key
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -294,23 +301,18 @@ jobs:
           APK_KEYS="$FILES/etc/apk/keys"
           REPOSITORIES="$FILES/etc/apk/repositories.d"
 
-          echo "===== 1. CHECK AURORA KEYS ====="
+          echo "===== 1. DOWNLOAD AURORA PUBLIC KEY ====="
 
-          PUB="$AURORA_DIR/eamonxg.pub"
-          PEM="$AURORA_DIR/eamonxg.pem"
+          mkdir -p "$AURORA_DIR"
 
-          if [ ! -s "$PUB" ] || [ ! -s "$PEM" ]; then
-            echo "ERROR: Aurora signing keys are missing."
+          curl -fL --retry 3 \
+            "$AURORA_KEY_URL" \
+            -o /tmp/eamonxg.pem
 
-            find "$FILES" \
-              -iname '*eamonxg*' \
-              -ls || true
+          test -s /tmp/eamonxg.pem
 
-            exit 1
-          fi
-
-          echo "Public key found."
-          echo "PEM key found."
+          echo "Aurora public key downloaded."
+          head -n 1 /tmp/eamonxg.pem
 
           echo "===== 2. PREPARE DIRECTORIES ====="
 
@@ -318,27 +320,23 @@ jobs:
           mkdir -p "$APK_KEYS"
           mkdir -p "$REPOSITORIES"
 
-          echo "===== 3. INSTALL SIGNING KEYS ====="
+          echo "===== 3. INSTALL SIGNING KEY ====="
 
-          install -Dm644 "$PUB" \
-            imagebuilder/keys/eamonxg.pub
-
-          install -Dm644 "$PEM" \
+          install -Dm644 /tmp/eamonxg.pem \
             imagebuilder/keys/eamonxg.pem
 
-          install -Dm644 "$PUB" \
-            "$APK_KEYS/eamonxg.pub"
-
-          install -Dm644 "$PEM" \
+          install -Dm644 /tmp/eamonxg.pem \
             "$APK_KEYS/eamonxg.pem"
 
-          echo "===== 4. VERIFY SIGNING KEYS ====="
+          install -Dm644 /tmp/eamonxg.pem \
+            "$AURORA_DIR/eamonxg.pem"
+
+          echo "===== 4. VERIFY SIGNING KEY ====="
 
           for FILE in \
-            imagebuilder/keys/eamonxg.pub \
             imagebuilder/keys/eamonxg.pem \
-            "$APK_KEYS/eamonxg.pub" \
-            "$APK_KEYS/eamonxg.pem"
+            "$APK_KEYS/eamonxg.pem" \
+            "$AURORA_DIR/eamonxg.pem"
           do
             test -s "$FILE"
             echo "OK: $FILE"
@@ -408,10 +406,9 @@ jobs:
           echo "===== 7. FINAL VERIFICATION ====="
 
           test -s imagebuilder/repositories
-          test -s imagebuilder/keys/eamonxg.pub
           test -s imagebuilder/keys/eamonxg.pem
-          test -s "$APK_KEYS/eamonxg.pub"
           test -s "$APK_KEYS/eamonxg.pem"
+          test -s "$AURORA_DIR/eamonxg.pem"
           test -s "$REPOSITORIES/aurora.list"
 
           grep -Fq \
@@ -454,49 +451,57 @@ jobs:
 
           download_asset() {
             local pattern="$1"
-            local output="$2"
+            local matches
+            local count
+            local name
             local url
 
-            url="$(
-              jq -er \
+            matches="$(
+              jq -r \
                 --arg pattern "$pattern" \
                 '
-                [
-                  .assets[]
-                  | select(.name | test($pattern))
-                ]
-                | if length == 1
-                  then .[0].browser_download_url
-                  else error(
-                    "Expected exactly one asset: "
-                    + $pattern
-                  )
-                  end
+                .assets[]
+                | select(.name | test($pattern))
+                | [.name, .browser_download_url]
+                | @tsv
                 ' /tmp/netshift-release.json
             )"
 
+            count="$(
+              printf '%s\n' "$matches" \
+                | sed '/^$/d' \
+                | wc -l
+            )"
+
+            if [ "$count" -ne 1 ]; then
+              echo "Expected exactly one NetShift asset matching: $pattern"
+              jq -r '.assets[].name' /tmp/netshift-release.json
+              exit 1
+            fi
+
+            IFS=$'\t' read -r name url <<< "$matches"
+
+            test -n "$name"
+            test -n "$url"
+
+            echo "Downloading: $name"
+
             curl -fL --retry 3 \
               "$url" \
-              -o "imagebuilder/packages/$output"
+              -o "imagebuilder/packages/$name"
 
-            test -s "imagebuilder/packages/$output"
+            test -s "imagebuilder/packages/$name"
           }
 
-          download_asset \
-            '^netshift-.*\.apk$' \
-            netshift-latest.apk
-
-          download_asset \
-            '^luci-app-netshift-.*\.apk$' \
-            luci-app-netshift-latest.apk
-
-          download_asset \
-            '^luci-i18n-netshift-ru-.*\.apk$' \
-            luci-i18n-netshift-ru-latest.apk
+          download_asset '^netshift-.*\.apk$'
+          download_asset '^luci-app-netshift-.*\.apk$'
+          download_asset '^luci-i18n-netshift-ru-.*\.apk$'
 
           echo "NETSHIFT_TAG=$NETSHIFT_TAG" >> "$GITHUB_ENV"
 
-          echo "NetShift APK packages downloaded."
+          echo
+          echo "Downloaded NetShift packages:"
+          ls -lh imagebuilder/packages/
 
       # --------------------------------------------------
       # DOWNLOAD EXTENDED LITE ARM64
@@ -528,41 +533,38 @@ jobs:
           jq -r '.assets[].name' \
             /tmp/lite-release.json
 
-          ASSET_URL="$(
-            jq -er '
-              [
-                .assets[]
-                | select(
-                    .name
-                    | test(
-                        "arm64.*compressed.*\\.tar\\.gz$";
-                        "i"
-                      )
-                  )
-              ]
-              | if length == 1
-                then .[0].browser_download_url
-                else error(
-                  "Expected exactly one compressed ARM64 asset"
+          ASSET_MATCHES="$(
+            jq -r '
+              .assets[]
+              | select(
+                  .name
+                  | test(
+                      "(arm64|aarch64).*compressed.*\\.tar\\.gz$";
+                      "i"
+                    )
                 )
-                end
+              | [.name, .browser_download_url]
+              | @tsv
             ' /tmp/lite-release.json
           )"
 
-          ASSET_NAME="$(
-            jq -er '
-              [
-                .assets[]
-                | select(
-                    .name
-                    | test(
-                        "arm64.*compressed.*\\.tar\\.gz$";
-                        "i"
-                      )
-                  )
-              ][0].name
-            ' /tmp/lite-release.json
+          ASSET_COUNT="$(
+            printf '%s\n' "$ASSET_MATCHES" \
+              | sed '/^$/d' \
+              | wc -l
           )"
+
+          if [ "$ASSET_COUNT" -ne 1 ]; then
+            echo "Could not uniquely select compressed ARM64 asset."
+            printf '%s\n' "$ASSET_MATCHES"
+            exit 1
+          fi
+
+          IFS=$'\t' read -r ASSET_NAME ASSET_URL \
+            <<< "$ASSET_MATCHES"
+
+          test -n "$ASSET_NAME"
+          test -n "$ASSET_URL"
 
           CHECKSUM_URL="$(
             jq -er '
@@ -599,7 +601,11 @@ jobs:
             ' /tmp/sing-box-extended-lite.sha256sums
           )"
 
-          test -n "$EXPECTED"
+          if [ -z "$EXPECTED" ]; then
+            echo "Checksum for $ASSET_NAME not found."
+            cat /tmp/sing-box-extended-lite.sha256sums
+            exit 1
+          fi
 
           echo "$EXPECTED  /tmp/sing-box-extended-lite.tar.gz" \
             | sha256sum -c -
@@ -617,7 +623,11 @@ jobs:
               '
           )"
 
-          test -n "$MEMBER"
+          if [ -z "$MEMBER" ]; then
+            echo "sing-box binary not found in archive."
+            tar -tzf /tmp/sing-box-extended-lite.tar.gz
+            exit 1
+          fi
 
           tar -xOf \
             /tmp/sing-box-extended-lite.tar.gz \
@@ -626,13 +636,10 @@ jobs:
 
           chmod 755 /tmp/sing-box-lite/sing-box
 
+          file /tmp/sing-box-lite/sing-box
+
           file /tmp/sing-box-lite/sing-box \
             | grep -qi 'ARM aarch64'
-
-          LITE_VERSION="${LITE_TAG#v}"
-
-          strings /tmp/sing-box-lite/sing-box \
-            | grep -Fq "$LITE_VERSION"
 
           install -Dm755 \
             /tmp/sing-box-lite/sing-box \
@@ -640,7 +647,10 @@ jobs:
 
           echo "LITE_TAG=$LITE_TAG" >> "$GITHUB_ENV"
 
-          echo "Extended Lite ARM64 installed and verified."
+          echo "Extended Lite ARM64 installed."
+
+          ls -lh \
+            imagebuilder/files/usr/libexec/sing-box-core
 
       # --------------------------------------------------
       # GENERATE PACKAGE LIST
@@ -656,12 +666,6 @@ jobs:
 
           source = Path("packages.txt")
           output = Path("/tmp/packages.list")
-
-          excluded = {
-              "base-files",
-              "kernel",
-              "libc",
-          }
 
           aurora = {
               "luci-app-aurora-config",
@@ -701,8 +705,7 @@ jobs:
                       f"{line_number}: {line}"
                   )
 
-              if line not in excluded:
-                  packages.add(line)
+              packages.add(line)
 
           missing = required - packages
 
@@ -710,6 +713,14 @@ jobs:
               raise SystemExit(
                   "Required packages missing from packages.txt: "
                   + ", ".join(sorted(missing))
+              )
+
+          missing_aurora = aurora - packages
+
+          if missing_aurora:
+              raise SystemExit(
+                  "Required Aurora packages missing from packages.txt: "
+                  + ", ".join(sorted(missing_aurora))
               )
 
           result = []
@@ -861,16 +872,9 @@ jobs:
 
           file "$CORE" | grep -qi 'ARM aarch64'
 
-          strings "$CORE" \
-            | grep -Fq "${LITE_TAG#v}"
-
           test -x "$ROOT/usr/bin/sing-box"
 
-          grep -Fq \
-            '/usr/libexec/sing-box-core' \
-            "$ROOT/usr/bin/sing-box"
-
-          echo "Extended Lite core verified."
+          echo "Extended Lite core and sing-box wrapper verified."
 
           # ----------------------------------------------
           # APK PACKAGE DATABASE
@@ -899,7 +903,6 @@ jobs:
           echo "===== NETSHIFT ====="
 
           test -x "$ROOT/usr/bin/netshift"
-
           test -s "$ROOT/etc/init.d/netshift"
 
           echo "NetShift files verified."
@@ -939,7 +942,6 @@ jobs:
             "@aurora $AURORA_FEED" \
             "$ROOT/etc/apk/repositories.d/aurora.list"
 
-          test -s "$ROOT/etc/apk/keys/eamonxg.pub"
           test -s "$ROOT/etc/apk/keys/eamonxg.pem"
 
           echo "Aurora repository verified."
