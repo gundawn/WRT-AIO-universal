@@ -160,10 +160,6 @@ jobs:
                       skipped.append(name)
                       continue
 
-                  if name.startswith("usr/share/aurora/feed/"):
-                      skipped.append(name)
-                      continue
-
                   if (
                       name.startswith("www/luci-static/aurora/images/")
                       and name not in aurora_images
