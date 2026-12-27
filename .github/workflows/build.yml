@@ -170,7 +170,7 @@ jobs:
                       continue
 
                   # Aurora signing keys are supplied separately.
-                  # The backup does not need to contain them.
+                  # They are not required in the backup archive.
 
                   if (
                       name.startswith(
@@ -455,6 +455,11 @@ jobs:
             local count
             local name
             local url
+            local downloaded
+            local pkgname
+            local pkgver
+            local expected
+            local metadata
 
             matches="$(
               jq -r \
@@ -484,13 +489,102 @@ jobs:
             test -n "$name"
             test -n "$url"
 
-            echo "Downloading: $name"
+            downloaded="/tmp/$name"
+
+            echo "Downloading release asset: $name"
 
             curl -fL --retry 3 \
               "$url" \
-              -o "imagebuilder/packages/$name"
+              -o "$downloaded"
 
-            test -s "imagebuilder/packages/$name"
+            test -s "$downloaded"
+
+            # Read the actual APK metadata instead of trusting
+            # the GitHub release asset filename.
+            metadata="$(
+              python3 - "$downloaded" <<'PY'
+          import sys
+          import tarfile
+
+          archive = sys.argv[1]
+
+          with tarfile.open(archive, "r:gz") as tar:
+              member = next(
+                  (
+                      item for item in tar.getmembers()
+                      if item.name == ".PKGINFO"
+                      or item.name.endswith("/.PKGINFO")
+                  ),
+                  None
+              )
+
+              if member is None:
+                  raise SystemExit(
+                      "APK archive does not contain .PKGINFO"
+                  )
+
+              stream = tar.extractfile(member)
+
+              if stream is None:
+                  raise SystemExit(
+                      "Cannot read APK .PKGINFO"
+                  )
+
+              content = stream.read().decode(
+                  "utf-8",
+                  errors="replace"
+              )
+
+          values = {}
+
+          for line in content.splitlines():
+              if " = " not in line:
+                  continue
+
+              key, value = line.split(" = ", 1)
+
+              if key in ("pkgname", "pkgver", "arch"):
+                  values[key] = value.strip()
+
+          if not values.get("pkgname"):
+              raise SystemExit("APK pkgname is missing")
+
+          if not values.get("pkgver"):
+              raise SystemExit("APK pkgver is missing")
+
+          print(
+              values["pkgname"] + "\t"
+              + values["pkgver"] + "\t"
+              + values.get("arch", "unknown")
+          )
+          PY
+            )"
+
+            IFS=$'\t' read -r pkgname pkgver pkgarch \
+              <<< "$metadata"
+
+            test -n "$pkgname"
+            test -n "$pkgver"
+
+            expected="${pkgname}-${pkgver}.apk"
+
+            echo "APK package: $pkgname"
+            echo "APK version: $pkgver"
+            echo "APK architecture: $pkgarch"
+            echo "Local filename: $expected"
+
+            if [ -e "imagebuilder/packages/$expected" ]; then
+              echo "Duplicate APK filename: $expected"
+              exit 1
+            fi
+
+            install -m 0644 \
+              "$downloaded" \
+              "imagebuilder/packages/$expected"
+
+            test -s "imagebuilder/packages/$expected"
+
+            echo "Installed into local package directory: $expected"
           }
 
           download_asset '^netshift-.*\.apk$'
@@ -500,8 +594,40 @@ jobs:
           echo "NETSHIFT_TAG=$NETSHIFT_TAG" >> "$GITHUB_ENV"
 
           echo
-          echo "Downloaded NetShift packages:"
+          echo "Final local NetShift APK repository:"
           ls -lh imagebuilder/packages/
+
+          echo
+          echo "Verified APK metadata:"
+          for package in imagebuilder/packages/*.apk; do
+            echo "===== $package ====="
+
+            python3 - "$package" <<'PY'
+          import sys
+          import tarfile
+
+          with tarfile.open(sys.argv[1], "r:gz") as tar:
+              member = next(
+                  item for item in tar.getmembers()
+                  if item.name == ".PKGINFO"
+                  or item.name.endswith("/.PKGINFO")
+              )
+
+              stream = tar.extractfile(member)
+
+              if stream is None:
+                  raise SystemExit("Cannot read .PKGINFO")
+
+              for line in stream.read().decode(
+                  "utf-8",
+                  errors="replace"
+              ).splitlines():
+                  if line.startswith(
+                      ("pkgname = ", "pkgver = ", "arch = ")
+                  ):
+                      print(line)
+          PY
+          done
 
       # --------------------------------------------------
       # DOWNLOAD EXTENDED LITE ARM64
@@ -610,8 +736,6 @@ jobs:
           echo "$EXPECTED  /tmp/sing-box-extended-lite.tar.gz" \
             | sha256sum -c -
 
-          mkdir -p /tmp/sing-box-lite
-
           MEMBER="$(
             tar -tzf /tmp/sing-box-extended-lite.tar.gz \
               | awk '
@@ -632,17 +756,17 @@ jobs:
           tar -xOf \
             /tmp/sing-box-extended-lite.tar.gz \
             "$MEMBER" \
-            > /tmp/sing-box-lite/sing-box
+            > /tmp/sing-box-lite
 
-          chmod 755 /tmp/sing-box-lite/sing-box
+          chmod 755 /tmp/sing-box-lite
 
-          file /tmp/sing-box-lite/sing-box
+          file /tmp/sing-box-lite
 
-          file /tmp/sing-box-lite/sing-box \
+          file /tmp/sing-box-lite \
             | grep -qi 'ARM aarch64'
 
           install -Dm755 \
-            /tmp/sing-box-lite/sing-box \
+            /tmp/sing-box-lite \
             imagebuilder/files/usr/libexec/sing-box-core
 
           echo "LITE_TAG=$LITE_TAG" >> "$GITHUB_ENV"
